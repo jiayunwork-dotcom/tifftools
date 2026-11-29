@@ -14,8 +14,9 @@ import tempfile
 from .constants import (Datatype, EPSGTypes, GeoTiffAngularUnits, GeoTiffGeoKey, GeoTiffLinearUnits,
                         GeoTiffTransformations, Tag, get_or_create_tag)
 from .exceptions import TifftoolsError
-from .tifftools import (EXPORTABLE, _export_isolation_result, check_export_isolation, read_tiff,
-                        read_tiff_limit_ifds, write_tiff)
+from .tifftools import (EXPORTABLE, _export_isolation_result,
+                        _normalize_strip_replacement_items as _normalize_strip_items,
+                        check_export_isolation, read_tiff, read_tiff_limit_ifds, write_tiff)
 
 logger = logging.getLogger(__name__)
 
@@ -641,8 +642,68 @@ def _tiff_set(source, output=None, setlist=None, unset=None, setfrom=None,
                dedup=kwargs.get('dedup', False))
 
 
+def _normalize_strip_replacement_items(items):
+    """
+    Normalize strip replacement five-tuples from a library or command line
+    call, converting the four index values to integers.
+
+    :param items: a list of (page, strip, donor_path, donor_page, donor_strip)
+        tuples; the index values may be strings when they come from the
+        command line.
+    :returns: a list of five-tuples with integer indices.
+    :raises TifftoolsError: if an item is malformed or an index is not an
+        integer.
+    """
+    normalized = _normalize_strip_items(items)
+    result = []
+    for page, strip, donorPath, donorPage, donorStrip in normalized:
+        raw_indices = (page, strip, donorPage, donorStrip)
+        if any(isinstance(value, bool) for value in raw_indices):
+            msg = (
+                'Strip replacement indices must be integers: '
+                '(page=%r, strip=%r, donor_page=%r, donor_strip=%r).' %
+                raw_indices)
+            raise TifftoolsError(msg)
+        try:
+            indices = tuple(int(value) for value in raw_indices)
+        except (TypeError, ValueError):
+            msg = (
+                'Strip replacement indices must be integers: '
+                '(page=%r, strip=%r, donor_page=%r, donor_strip=%r).' %
+                raw_indices)
+            raise TifftoolsError(msg)
+        page, strip, donorPage, donorStrip = indices
+        if not isinstance(donorPath, (str, os.PathLike)) or donorPath == '-':
+            msg = 'Strip replacement donor must be a local file path, not %r.' % (
+                donorPath, )
+            raise TifftoolsError(msg)
+        result.append((page, strip, donorPath, donorPage, donorStrip))
+    return result
+
+
+def _tiff_set_strip_replacements(source, output, strip_replacements,
+                                 overwrite, **kwargs):
+    """
+    Replace selected strips of a tiff page with compressed strip bytes from
+    donor tiff files.  No other tags or directories are modified.
+
+    :param source: the local source path.
+    :param output: the local output path.
+    :param strip_replacements: a list of
+        (page, strip, donor_path, donor_page, donor_strip) five-tuples.
+    :param overwrite: if False, throw an error if the output already exists.
+    """
+    items = _normalize_strip_replacement_items(strip_replacements)
+    info = read_tiff(source, maxUnknown=kwargs.get('maxUnknown'))
+    _apply_flags_to_ifd(info, **kwargs)
+    write_tiff(info, output, allowExisting=overwrite,
+               ifdsFirst=kwargs.get('ifdsfirst', False),
+               dedup=kwargs.get('dedup', False),
+               strip_replacements=items)
+
+
 def tiff_set(source, output=None, overwrite=False, setlist=None, unset=None,
-             setfrom=None, **kwargs):
+             setfrom=None, strip_replacements=None, **kwargs):
     """
     Set or unset tags in a tiff file.
 
@@ -662,7 +723,41 @@ def tiff_set(source, output=None, overwrite=False, setlist=None, unset=None,
     :param setfrom: a list of tuples of the form (tag, tifffile), where tag is
         of the form <tag name or number>[,<ifd-#>[,...]].  The value will have
         the same datatype as the tifffile it is read from.
+    :param strip_replacements: an optional list of
+        (page, strip, donor_path, donor_page, donor_strip) five-tuples that
+        replace the compressed bytes of selected strips with bytes from donor
+        tiff files.  Pages and strips are 0-based; only top-level pages are
+        counted.  Both pages must be 8-bit unsigned Deflate strip pages with
+        matching geometry, and only local file paths are allowed.  This cannot
+        be combined with setlist, unset, or setfrom.
     """
+    if strip_replacements:
+        if setlist is not None or unset is not None or setfrom is not None:
+            msg = ('Strip replacement cannot be combined with --set, --unset, '
+                   'or --setfrom edits.')
+            raise TifftoolsError(msg)
+        if not isinstance(source, (str, os.PathLike)) or source == '-':
+            msg = 'Strip replacement requires a local source file path.'
+            raise TifftoolsError(msg)
+        if output is None:
+            output = source
+        if not isinstance(output, (str, os.PathLike)) or output == '-':
+            msg = 'Strip replacement requires a local output file path.'
+            raise TifftoolsError(msg)
+        if os.path.exists(output) and not overwrite:
+            raise TifftoolsError('File already exists: %s' % output)
+        if os.path.realpath(source) == os.path.realpath(output) and source != '-':
+            with tempfile.TemporaryDirectory('tifftools') as tmpdir:
+                tempOutput = os.path.join(tmpdir, 'output.tiff')
+                _tiff_set_strip_replacements(
+                    source, tempOutput, strip_replacements, overwrite, **kwargs)
+                with open(source, 'r+b') as fdest, open(tempOutput, 'rb') as fsrc:
+                    fdest.truncate(0)
+                    shutil.copyfileobj(fsrc, fdest)
+        else:
+            _tiff_set_strip_replacements(
+                source, output, strip_replacements, overwrite, **kwargs)
+        return
     if output is None:
         output = source
     if os.path.exists(output) and not overwrite:
@@ -957,7 +1052,8 @@ use 'sample.tiff,1'."""
         'set',
         help='set source [--overwrite] [output] '
         '[--set TAG[:DATATYPE][,<IFD-#>] VALUE] [--unset TAG:[,<IFD-#>]] '
-        '[--setfrom TAG[,<IFD-#>] TIFFPATH]',
+        '[--setfrom TAG[,<IFD-#>] TIFFPATH] '
+        '[--replace-strip PAGE STRIP DONOR D_PAGE D_STRIP]',
         description='Set tags in a TIFF file.',
         epilog=epilog)
     parserSet.add_argument(
@@ -969,7 +1065,8 @@ use 'sample.tiff,1'."""
         'output', nargs='?',
         help='Output file, - for stdout.  If no output file is specified, the '
         'source file is rewritten.')
-    parserSet.add_argument(
+    setEdits = parserSet.add_mutually_exclusive_group()
+    setEdits.add_argument(
         '--set', '-s', nargs=2, action='append', dest='setlist',
         metavar=('TAG[:DATATYPE][,<IFD-#>]', 'VALUE'),
         help='Set a tag.  The tag can be a case-insensitive name or integer, '
@@ -981,15 +1078,28 @@ use 'sample.tiff,1'."""
         'from a file.  Specify a specific IFD or sub-IFD by appending to the '
         'tag.  If no datatype is specified, the datatype will be determined '
         'from the known tag datatypes and inspection of the passed value.')
-    parserSet.add_argument(
+    setEdits.add_argument(
         '--unset', '-u', action='append',
         metavar=('TAG:[,<IFD-#>]', ),
         help='Unset a tag.  The tag can be a case-insensitive name or '
         'integer.')
-    parserSet.add_argument(
+    setEdits.add_argument(
         '--setfrom', '--set-from', '-f', nargs=2, action='append',
         metavar=('TAG[,<IFD-#>]', 'TIFFPATH'),
         help='Set a tag, reading the value from another TIFF file.')
+    setEdits.add_argument(
+        '--replace-strip', action='append', nargs=5,
+        metavar=('PAGE', 'STRIP', 'DONOR', 'D_PAGE', 'D_STRIP'),
+        help='Replace the compressed bytes of strip STRIP of top-level page '
+        'PAGE with strip D_STRIP of top-level page D_PAGE of the local donor '
+        'file DONOR.  All page and strip numbers are 0-based and pages count '
+        'only top-level directories.  May be repeated to replace additional '
+        'strips.  Both pages must be 8-bit unsigned sample Deflate '
+        '(Compression=8) strip pages with PlanarConfig, Predictor, and '
+        'FillOrder equal to 1 (defaults are treated as 1), matching image '
+        'geometry, and strips of equal height.  Only local paths are allowed '
+        'and the output may be the source file with --overwrite.  Cannot be '
+        'combined with --set, --unset, or --setfrom.')
 
     for parser in (secondaryParser, parserSplit, parserConcat, parserInfo, parserSet):
         for argument in argumentsForAllParsers:
@@ -1009,6 +1119,10 @@ use 'sample.tiff,1'."""
     args = mainParser.parse_args(notInSecondary)
     for k, v in vars(secondary).items():
         setattr(args, k, v)
+    if getattr(args, 'replace_strip', None):
+        args.strip_replacements = [tuple(entry) for entry in args.replace_strip]
+    else:
+        args.strip_replacements = None
     logging.basicConfig(
         stream=sys.stderr, level=max(1, logging.WARNING - 10 * (args.verbose - args.silent)))
     logger.debug('Parsed arguments: %r', args)

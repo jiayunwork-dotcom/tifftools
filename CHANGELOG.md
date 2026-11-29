@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Features
+- Add a strip replacement mode to `tifftools set`: the repeatable `--replace-strip PAGE STRIP DONOR D_PAGE D_STRIP` option replaces the compressed bytes of selected strips of a top-level page with strips from a local donor TIFF, leaving every other page, subdirectory, tag value, and strip order unchanged.  The same capability is available through `tifftools.tiff_set(..., strip_replacements=items)` and the `strip_replacements` parameter of `write_tiff`, where each item is a `(page, strip, donor_path, donor_page, donor_strip)` five-tuple
 - Add an optional isolated export mode: `tifftools dump --exclude <pages>` checks whether a tiff can be exported without the specified 0-based top-level pages (reporting `exportable`, `overlap`, or `unverifiable`), and `tifftools concat --exclude <pages> source output` writes the redacted copy only when the check passes.  The same check is available as `tifftools.check_export_isolation` and via the `exclude` parameter of `tifftools.tiff_dump` and `tifftools.tiff_concat`
 - Add a `strict` parameter to `read_tiff` that detects cyclic directory references and records incompletely read directories
 

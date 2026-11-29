@@ -46,6 +46,8 @@ Commands
 
 - ``tifftools set source [--overwrite] [output] [--set TAG[:DATATYPE][,<IFD-#>] VALUE] [--unset TAG:[,<IFD-#>]] [--setfrom TAG[,<IFD-#>] TIFFPATH]``: modify, add, or remove tags.  This is also available as the library function ``tifftools.tiff_set``.
 
+- ``tifftools set source [--overwrite] [output] --replace-strip PAGE STRIP DONOR D_PAGE D_STRIP``: replace the compressed bytes of selected strips without changing anything else.  The option is repeatable, so several strips can be replaced in one call.  Pages count only top-level directories and both page and strip numbers are 0-based.  Only local paths are accepted, the output may be the source file itself with ``--overwrite``, and strip replacement cannot be combined with ``--set``, ``--unset``, or ``--setfrom``.  Both the target and donor pages must be 8-bit unsigned sample Deflate (Compression=8) strip pages with PlanarConfig, Predictor, and FillOrder equal to 1 (missing values default to 1), matching ImageWidth, ImageLength, RowsPerStrip, SamplesPerPixel, BitsPerSample, Photometric, and ExtraSamples, and the two selected strips must have the same height.  Their byte order and TIFF header format (classic or BigTIFF) may differ.  This is also available as the library function ``tifftools.tiff_set`` with the ``strip_replacements`` parameter and as the ``strip_replacements`` parameter of ``write_tiff``.
+
 Library Functions
 =================
 
@@ -112,6 +114,14 @@ Copy tags from one image to another:
 .. code-block:: bash
 
     tifftools set mypic.tif mypic_tagged.tif --setfrom ImageDescription photograph_tagged.tif --setfrom Orientation photograph_tagged.tif
+
+Replace individual strips with strips from a rescanned donor page:
+
+.. code-block:: bash
+
+    tifftools set rescanned_page.tif corrected_page.tif \
+        --replace-strip 0 2 donor_scan.tif 0 2 \
+        --replace-strip 0 5 donor_scan.tif 0 5
 
 Check whether a multi-page TIFF can be shared without its second page, then
 write the redacted copy:
@@ -211,6 +221,79 @@ Copy tags from one image to another:
         ('Orientation', target),
     ]
     tifftools.tiff_set('mypic.tif', 'mypic_tagged.tif', setfrom=setfrom)
+
+Replace selected strips of a page with strips from a donor TIFF.  Each item
+is a ``(page, strip, donor_path, donor_page, donor_strip)`` five-tuple; pages
+count only top-level directories and all indices are 0-based.  The example
+below first builds two small, eligible 8-bit Deflate strip TIFFs using only
+the standard library:
+
+.. code-block:: python
+
+    import struct
+    import zlib
+
+    import tifftools
+
+    def write_deflate_tiff(path, height=8, rows_per_strip=4, seed=0):
+        width = 8
+        rows = [bytes((seed + r + c) & 0xFF for c in range(width))
+                for r in range(height)]
+        strips = [zlib.compress(b''.join(rows[i:i + rows_per_strip]))
+                  for i in range(0, height, rows_per_strip)]
+        count = len(strips)
+        # tag -> (datatype SHORT=3/LONG=4, count, inline or offset payload)
+        specs = {
+            256: (3, 1, struct.pack('<H', width)),
+            257: (4, 1, struct.pack('<L', height)),
+            258: (3, 1, struct.pack('<H', 8)),           # BitsPerSample
+            259: (3, 1, struct.pack('<H', 8)),           # Compression = Deflate
+            262: (3, 1, struct.pack('<H', 1)),           # Photometric
+            277: (3, 1, struct.pack('<H', 1)),           # SamplesPerPixel
+            278: (4, 1, struct.pack('<L', rows_per_strip)),
+        }
+        header_size, entry_size = 8, 12
+        cursor = header_size + 2 + entry_size * (len(specs) + 2) + 4
+        strip_offset_position = cursor
+        cursor += 4 * count
+        byte_count_position = cursor
+        cursor += 4 * count
+        image_position = cursor
+        strip_offsets = []
+        for strip in strips:
+            strip_offsets.append(cursor)
+            cursor += len(strip)
+        specs[273] = (4, count, struct.pack('<L', strip_offset_position))
+        specs[279] = (4, count, struct.pack('<L', byte_count_position))
+        blob = bytearray(b'II' + struct.pack('<HL', 42, header_size))
+        blob += struct.pack('<H', len(specs))
+        for tag in sorted(specs):
+            datatype, tag_count, payload = specs[tag]
+            value_field = payload + b'\x00' * (4 - len(payload))
+            blob += struct.pack('<HHI', tag, datatype, tag_count) + value_field
+        blob += struct.pack('<L', 0)
+        blob += struct.pack('<%dL' % count, *strip_offsets)
+        blob += struct.pack('<%dL' % count, *[len(s) for s in strips])
+        for strip in strips:
+            blob += strip
+        with open(path, 'wb') as fptr:
+            fptr.write(bytes(blob))
+
+    write_deflate_tiff('rescanned_page.tif', seed=0)
+    write_deflate_tiff('donor_scan.tif', seed=100)
+
+    items = [
+        (0, 0, 'donor_scan.tif', 0, 0),
+        (0, 1, 'donor_scan.tif', 0, 1),
+    ]
+    # Either entry point may be used:
+    tifftools.tiff_set('rescanned_page.tif', 'corrected_page.tif',
+                       strip_replacements=items)
+    tifftools.write_tiff(tifftools.read_tiff('rescanned_page.tif'),
+                         'corrected_page_copy.tif', strip_replacements=items)
+    # With --overwrite semantics, the source file may be rewritten in place:
+    tifftools.tiff_set('rescanned_page.tif', overwrite=True,
+                       strip_replacements=items)
 
 Purpose
 =======
