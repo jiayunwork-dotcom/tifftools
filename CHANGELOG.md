@@ -1,5 +1,11 @@
 # Change Log
 
+## Unreleased
+
+### Features
+- Add an optional isolated export mode: `tifftools dump --exclude <pages>` checks whether a tiff can be exported without the specified 0-based top-level pages (reporting `exportable`, `overlap`, or `unverifiable`), and `tifftools concat --exclude <pages> source output` writes the redacted copy only when the check passes.  The same check is available as `tifftools.check_export_isolation` and via the `exclude` parameter of `tifftools.tiff_dump` and `tifftools.tiff_concat`
+- Add a `strict` parameter to `read_tiff` that detects cyclic directory references and records incompletely read directories
+
 ## Version 1.5.2
 
 ### Improvements

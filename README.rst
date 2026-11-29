@@ -38,7 +38,11 @@ Commands
 
 - ``tifftools concat [--overwrite] source [source ...] output``: merge multiple tiff files together.  Alias: ``tifftools merge``.  This is also available as the library function ``tifftools.tiff_concat``.
 
+- ``tifftools concat --exclude 1,3 [--overwrite] source output``: write a copy of a single tiff file without the specified 0-based top-level pages.  Excluding a page also excludes its subdirectories.  The output is only written if the remaining pages can be exported without referencing any strip or tile pixel bytes of the excluded pages; otherwise an error is reported and any existing output file is left unchanged.  The source is re-read and re-checked when the copy is written.  This is also available as the library function ``tifftools.tiff_concat`` with the ``exclude`` parameter.
+
 - ``tifftools dump [--max MAX] [--json] source [source ...]``: print information about a tiff file, including all tags, IFDs, and subIFDs.  Alias: ``tifftool info``.  This is also available as the library function ``tifftools.tiff_dump``.
+
+- ``tifftools dump --exclude 1,3 source``: instead of the usual dump, check whether the source could be exported without the specified 0-based top-level pages and print the verdict: ``exportable``, ``overlap`` (with the offsets of a kept and an excluded directory and the byte range they share), or ``unverifiable`` (with a reason).  This is also available as the library function ``tifftools.tiff_dump`` with the ``exclude`` parameter, which returns the check result.
 
 - ``tifftools set source [--overwrite] [output] [--set TAG[:DATATYPE][,<IFD-#>] VALUE] [--unset TAG:[,<IFD-#>]] [--setfrom TAG[,<IFD-#>] TIFFPATH]``: modify, add, or remove tags.  This is also available as the library function ``tifftools.tiff_set``.
 
@@ -48,6 +52,8 @@ Library Functions
 - read_tiff
 
 - write_tiff
+
+- check_export_isolation
 
 - Constants
 
@@ -107,6 +113,14 @@ Copy tags from one image to another:
 
     tifftools set mypic.tif mypic_tagged.tif --setfrom ImageDescription photograph_tagged.tif --setfrom Orientation photograph_tagged.tif
 
+Check whether a multi-page TIFF can be shared without its second page, then
+write the redacted copy:
+
+.. code-block:: bash
+
+    tifftools dump --exclude 1 photograph.tif
+    tifftools concat --exclude 1 photograph.tif photograph_shared.tif
+
 
 Python
 ------
@@ -134,6 +148,16 @@ Combine multiple TIFF files into one:
     inputs = ['./photo1.tif', './photo2.tif', './photo3.tif']
     result_path = './photos.tif'
     tifftools.tiff_concat(inputs, result_path)
+
+Check whether a multi-page TIFF can be shared without some of its pages, and
+write the redacted copy if it can:
+
+.. code-block:: python
+
+    import tifftools
+    check = tifftools.tiff_dump('photograph.tif', exclude=[1])
+    if check['status'] == 'exportable':
+        tifftools.tiff_concat(['photograph.tif'], 'photograph_shared.tif', exclude=[1])
 
 Add georeferencing:
 

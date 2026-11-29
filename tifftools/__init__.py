@@ -5,7 +5,7 @@ from .commands import main, tiff_concat, tiff_dump, tiff_info, tiff_merge, tiff_
 from .constants import Datatype, Tag, TiffDatatype, TiffTag
 from .exceptions import (MustBeBigTiffError, MustBeBigTiffException, TifftoolsError,
                          TifftoolsException, UnknownTagError, UnknownTagException)
-from .tifftools import read_tiff, write_tiff
+from .tifftools import check_export_isolation, read_tiff, write_tiff
 
 __version__ = importlib.metadata.version(__name__)
 
@@ -28,6 +28,7 @@ __all__ = (
 
     'read_tiff',
     'write_tiff',
+    'check_export_isolation',
 
     'tiff_concat',
     'tiff_dump',

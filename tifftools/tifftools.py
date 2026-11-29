@@ -36,7 +36,7 @@ def check_offset(filelen, offset, length):
     return allowed
 
 
-def read_tiff(path, maxUnknown=None):
+def read_tiff(path, maxUnknown=None, strict=False):
     """
     Read the non-imaging data from a TIFF and return a Python structure with
     the results.  The path may optionally be terminated with
@@ -80,6 +80,11 @@ def read_tiff(path, maxUnknown=None):
     :param path: the file or stream to read.
     :param maxUnknown: if not None, stop reading after this many unknown
         datatypes.
+    :param strict: if True, detect cyclic directory references instead of
+        looping on them, and record directories that could not be read
+        completely (for instance, because they are truncated, cyclic, or
+        contain an unknown datatype) in an 'incomplete' key of the returned
+        info dictionary.  If False, the read behaves as it always has.
     :returns: a dictionary of information on the tiff file.
     """
     limitIFDs = None
@@ -115,8 +120,19 @@ def read_tiff(path, maxUnknown=None):
         else:
             nextifd = struct.unpack(bom + 'L', tiff.read(4))[0]
         info['firstifd'] = nextifd
+        activeIfds = set() if strict else None
+        chainIfds = set() if strict else None
         while nextifd:
-            nextifd = read_ifd(tiff, info, nextifd, info['ifds'])
+            if chainIfds is not None:
+                if nextifd in chainIfds:
+                    logger.warning(
+                        'Cyclic IFD chain at offset %d (0x%x)', nextifd, nextifd)
+                    info.setdefault(
+                        'incomplete',
+                        'cyclic directory reference at offset %d (0x%x)' % (nextifd, nextifd))
+                    break
+                chainIfds.add(nextifd)
+            nextifd = read_ifd(tiff, info, nextifd, info['ifds'], activeIfds=activeIfds)
     logger.debug('read_tiff: %s', info)
     if limitIFDs:
         info, _ = read_tiff_limit_ifds(info, limitIFDs)
@@ -153,7 +169,7 @@ def read_tiff_limit_ifds(info, limitRecords, tagSet=Tag):
     return info, tagSet
 
 
-def read_ifd(tiff, info, ifdOffset, ifdList, tagSet=Tag):
+def read_ifd(tiff, info, ifdOffset, ifdList, tagSet=Tag, activeIfds=None):
     """
     Read an IFD and any subIFDs.
 
@@ -163,64 +179,84 @@ def read_ifd(tiff, info, ifdOffset, ifdList, tagSet=Tag):
     :param ifdOffset: byte location in file of this ifd.
     :param ifdList: a list that this ifd will be appended to.
     :param tagSet: the TiffConstantSet class to use for tags.
+    :param activeIfds: if not None, a set of ifd offsets that are currently
+        being read; it is used to detect cyclic references.  When specified,
+        directories that cannot be read completely are recorded in an
+        'incomplete' key of the info dictionary.
     """
     logger.debug(f'read_ifd: {ifdOffset} (0x{ifdOffset:X})')
     bom = info['endianPack']
     if not check_offset(info['size'], ifdOffset, 16 if info['bigtiff'] else 6):
+        if activeIfds is not None:
+            info.setdefault(
+                'incomplete',
+                'cannot read directory at offset %d (0x%x)' % (ifdOffset, ifdOffset))
         return None
-    tiff.seek(ifdOffset)
-    # Store the main path here.  This facilitates merging files.
-    ifd = {
-        'offset': ifdOffset,
-        'tags': {},
-        'path_or_fobj': info['path_or_fobj'],
-        'size': info['size'],
-        'bigEndian': info['bigEndian'],
-        'bigtiff': info['bigtiff'],
-    }
-    if info['bigtiff']:
-        ifd['tagcount'] = struct.unpack(bom + 'Q', tiff.read(8))[0]
-    else:
-        ifd['tagcount'] = struct.unpack(bom + 'H', tiff.read(2))[0]
-    for _entry in range(ifd['tagcount']):
-        if info['bigtiff']:
-            tag, datatype, count, data = struct.unpack(bom + 'HHQQ', tiff.read(20))
-            datalen = 8
-        else:
-            tag, datatype, count, data = struct.unpack(bom + 'HHLL', tiff.read(12))
-            datalen = 4
-        taginfo = {
-            'datatype': datatype,
-            'count': count,
-            'datapos': tiff.tell() - datalen,
+    if activeIfds is not None:
+        if ifdOffset in activeIfds:
+            logger.warning('Cyclic IFD reference at offset %d (0x%x)', ifdOffset, ifdOffset)
+            info.setdefault(
+                'incomplete',
+                'cyclic directory reference at offset %d (0x%x)' % (ifdOffset, ifdOffset))
+            return None
+        activeIfds.add(ifdOffset)
+    try:
+        ifd = {
+            'offset': ifdOffset,
+            'tags': {},
+            'path_or_fobj': info['path_or_fobj'],
+            'size': info['size'],
+            'bigEndian': info['bigEndian'],
+            'bigtiff': info['bigtiff'],
         }
-        if datatype not in Datatype:
-            if 'maxUnknown' in info:
-                info.setdefault('unknownDatatype', 0)
-                info['unknownDatatype'] += 1
-                if info['unknownDatatype'] + info.get('unknownTag', 0) > info['maxUnknown']:
-                    logger.info('Exceeded maximum unknown limit')
-                    return None
-            logger.warning(
-                'Unknown datatype %d (0x%X) in tag %d (0x%X)', datatype, datatype, tag, tag)
-            continue
-        if count * Datatype[taginfo['datatype']].size > datalen:
-            if (tagSet and tag in tagSet and tagSet[tag].get('ndpi_offset') and (
-                    not info.get('size') or info['size'] >= 0x100000000)):
-                info['ndpi'] = True
-                data = ifdOffset - ((ifdOffset - data) & 0xFFFFFFFF) if data < ifdOffset else data
-            taginfo['offset'] = data
-        if tag in ifd['tags']:
-            logger.warning('Duplicate tag %d: data at %d and %d' % (
-                tag, ifd['tags'][tag]['datapos'], taginfo['datapos']))
-        ifd['tags'][tag] = taginfo
-    if info['bigtiff'] or info.get('ndpi'):
-        nextifd = struct.unpack(bom + 'Q', tiff.read(8))[0]
-    else:
-        nextifd = struct.unpack(bom + 'L', tiff.read(4))[0]
-    read_ifd_tag_data(tiff, info, ifd, tagSet)
-    ifdList.append(ifd)
-    return nextifd
+        tiff.seek(ifdOffset)
+        if info['bigtiff']:
+            ifd['tagcount'] = struct.unpack(bom + 'Q', tiff.read(8))[0]
+        else:
+            ifd['tagcount'] = struct.unpack(bom + 'H', tiff.read(2))[0]
+        for _entry in range(ifd['tagcount']):
+            if info['bigtiff']:
+                tag, datatype, count, data = struct.unpack(bom + 'HHQQ', tiff.read(20))
+                datalen = 8
+            else:
+                tag, datatype, count, data = struct.unpack(bom + 'HHLL', tiff.read(12))
+                datalen = 4
+            taginfo = {
+                'datatype': datatype,
+                'count': count,
+                'datapos': tiff.tell() - datalen,
+            }
+            if datatype not in Datatype:
+                if 'maxUnknown' in info:
+                    info.setdefault('unknownDatatype', 0)
+                    info['unknownDatatype'] += 1
+                    if info['unknownDatatype'] + info.get('unknownTag', 0) > info['maxUnknown']:
+                        logger.info('Exceeded maximum unknown limit')
+                        return None
+                logger.warning(
+                    'Unknown datatype %d (0x%X) in tag %d (0x%X)', datatype, datatype, tag, tag)
+                continue
+            if count * Datatype[taginfo['datatype']].size > datalen:
+                if (tagSet and tag in tagSet and tagSet[tag].get('ndpi_offset') and (
+                        not info.get('size') or info['size'] >= 0x100000000)):
+                    info['ndpi'] = True
+                    data = ifdOffset - (
+                        (ifdOffset - data) & 0xFFFFFFFF) if data < ifdOffset else data
+                taginfo['offset'] = data
+            if tag in ifd['tags']:
+                logger.warning('Duplicate tag %d: data at %d and %d' % (
+                    tag, ifd['tags'][tag]['datapos'], taginfo['datapos']))
+            ifd['tags'][tag] = taginfo
+        if info['bigtiff'] or info.get('ndpi'):
+            nextifd = struct.unpack(bom + 'Q', tiff.read(8))[0]
+        else:
+            nextifd = struct.unpack(bom + 'L', tiff.read(4))[0]
+        read_ifd_tag_data(tiff, info, ifd, tagSet, activeIfds=activeIfds)
+        ifdList.append(ifd)
+        return nextifd
+    finally:
+        if activeIfds is not None:
+            activeIfds.discard(ifdOffset)
 
 
 @functools.lru_cache(maxsize=10)
@@ -237,7 +273,7 @@ def memoize_rawdata(rawdata):
     return rawdata
 
 
-def read_ifd_tag_data(tiff, info, ifd, tagSet=Tag):
+def read_ifd_tag_data(tiff, info, ifd, tagSet=Tag, activeIfds=None):
     """
     Read data from tags; read subifds.
 
@@ -246,6 +282,10 @@ def read_ifd_tag_data(tiff, info, ifd, tagSet=Tag):
         and contains big endian and bigtiff flags.
     :param ifd: the ifd record to get data for.
     :param tagSet: the TiffConstantSet class to use for tags.
+    :param activeIfds: if not None, a set of ifd offsets that are currently
+        being read; it is used to detect cyclic references.  When specified,
+        directories that cannot be read completely are recorded in an
+        'incomplete' key of the info dictionary.
     """
     bom = info['endianPack']
     for tag, taginfo in ifd['tags'].items():
@@ -253,6 +293,11 @@ def read_ifd_tag_data(tiff, info, ifd, tagSet=Tag):
         typesize = Datatype[taginfo['datatype']].size
         pos = taginfo.get('offset', taginfo['datapos'])
         if not check_offset(info['size'], pos, taginfo['count'] * typesize):
+            if activeIfds is not None:
+                info.setdefault(
+                    'incomplete',
+                    'cannot read data for tag %d (0x%x) in directory at offset '
+                    '%d (0x%x)' % (int(tag), int(tag), ifd['offset'], ifd['offset']))
             return
         tiff.seek(pos)
         rawdata = tiff.read(taginfo['count'] * typesize)
@@ -278,9 +323,21 @@ def read_ifd_tag_data(tiff, info, ifd, tagSet=Tag):
                 subifdRecord = []
                 taginfo['ifds'].append(subifdRecord)
                 nextifd = subifdOffset
+                chainIfds = set() if activeIfds is not None else None
                 while nextifd:
+                    if chainIfds is not None:
+                        if nextifd in chainIfds:
+                            logger.warning(
+                                'Cyclic IFD chain at offset %d (0x%x)', nextifd, nextifd)
+                            info.setdefault(
+                                'incomplete',
+                                'cyclic directory reference at offset %d (0x%x)' % (
+                                    nextifd, nextifd))
+                            break
+                        chainIfds.add(nextifd)
                     nextifd = read_ifd(
-                        tiff, info, nextifd, subifdRecord, getattr(tag, 'tagset', None))
+                        tiff, info, nextifd, subifdRecord, getattr(tag, 'tagset', None),
+                        activeIfds=activeIfds)
                     if subidx + 1 < len(subifdOffsets) and nextifd == subifdOffsets[subidx + 1]:
                         logger.warning('SubIFDs are double referenced')
                         break
@@ -770,3 +827,286 @@ def write_tag_data(dest, src, offsets, lengths, srclen, dedup=False):
             dest.write(data)
             length -= len(data)
     return destOffsets
+
+
+# Verdicts of check_export_isolation.
+EXPORTABLE = 'exportable'
+OVERLAP = 'overlap'
+UNVERIFIABLE = 'unverifiable'
+
+
+def _iter_ifd_tree(ifds):
+    """
+    Iterate through a list of ifds, recursively yielding every sub-ifd.
+
+    :param ifds: a list of ifd records.
+    :yields: each ifd record in the tree, parents before their sub-ifds.
+    """
+    for ifd in ifds:
+        yield ifd
+        for taginfo in ifd['tags'].values():
+            for subifd in taginfo.get('ifds') or []:
+                yield from _iter_ifd_tree(
+                    [subifd] if isinstance(subifd, dict) else subifd)
+
+
+def _ifd_record_range(info, ifd):
+    """
+    Get the byte range occupied by an ifd record (the tag count, the tag
+    entries, and the next-ifd pointer).
+
+    :param info: the tiff file information dictionary.
+    :param ifd: the ifd record.
+    :returns: a (start, length) tuple.
+    """
+    entrylen = 20 if info['bigtiff'] else 12
+    size = (8 if info['bigtiff'] else 2) + ifd['tagcount'] * entrylen + (
+        8 if info['bigtiff'] else 4)
+    return ifd['offset'], size
+
+
+def _offset_data_pairs(info, ifd, tag, taginfo):
+    """
+    Get the (offset, length) pairs that a tag with bytecounts refers to.  This
+    mirrors the pairing used when copying data blocks by source offset.
+
+    :param info: the tiff file information dictionary.
+    :param ifd: the ifd record containing the tag.
+    :param tag: the TiffTag of the offset tag.
+    :param taginfo: the tag record of the offset tag.
+    :returns: a list of (offset, length) pairs.
+    :raises TifftoolsError: if the offsets and lengths cannot be paired.
+    """
+    offsets = taginfo.get('data')
+    if offsets is None:
+        msg = 'Tag %d (0x%x) in directory at offset %d (0x%x) has no data.' % (
+            int(tag), int(tag), ifd['offset'], ifd['offset'])
+        raise TifftoolsError(msg)
+    if isinstance(tag.bytecounts, str):
+        bytecountsTag = ifd['tags'].get(int(Tag[tag.bytecounts]))
+        lengths = bytecountsTag.get('data') if bytecountsTag else None
+        if lengths is None or len(offsets) != len(lengths):
+            msg = 'Offsets and byte counts do not correspond in directory at offset %d (0x%x).' % (
+                ifd['offset'], ifd['offset'])
+            raise TifftoolsError(msg)
+    else:
+        lengths = [tag.bytecounts] * len(offsets)
+    return list(zip(offsets, lengths))
+
+
+def _ranges_from_pairs(info, ifd, pairs):
+    """
+    Convert (offset, length) pairs to half-open byte ranges, checking that
+    each range can actually be read from the source.  A zero offset is
+    skipped, since no data block is copied for it.
+
+    :param info: the tiff file information dictionary.
+    :param ifd: the ifd record the pairs belong to.
+    :param pairs: a list of (offset, length) pairs.
+    :returns: a list of (start, end, ifd offset) tuples.
+    :raises TifftoolsError: if a range is out of bounds.
+    """
+    ranges = []
+    for offset, length in pairs:
+        if not offset:
+            continue
+        if not check_offset(info['size'], offset, length):
+            msg = 'Byte range at offset %d (0x%x) with length %d in directory at offset %d (0x%x) is out of bounds.' % (  # noqa
+                offset, offset, length, ifd['offset'], ifd['offset'])
+            raise TifftoolsError(msg)
+        ranges.append((offset, offset + length, ifd['offset']))
+    return ranges
+
+
+def _check_ifd_complete(info, ifd):
+    """
+    Check that a directory was read completely: its record is within the file
+    and every tag has its data.
+
+    :param info: the tiff file information dictionary.
+    :param ifd: the ifd record to check.
+    :raises TifftoolsError: if the directory was not read completely.
+    """
+    offset, length = _ifd_record_range(info, ifd)
+    if not check_offset(info['size'], offset, length):
+        msg = 'Directory record at offset %d (0x%x) extends beyond the end of the file.' % (
+            offset, offset)
+        raise TifftoolsError(msg)
+    for tag, taginfo in ifd['tags'].items():
+        if int(taginfo['datatype']) not in Datatype:
+            msg = 'Unknown datatype %d (0x%x) in tag %d (0x%x) in directory at offset %d (0x%x).' % (  # noqa
+                taginfo['datatype'], taginfo['datatype'], tag, tag, ifd['offset'], ifd['offset'])
+            raise TifftoolsError(msg)
+        if 'data' not in taginfo and 'ifds' not in taginfo:
+            msg = 'Tag %d (0x%x) in directory at offset %d (0x%x) was not read completely.' % (
+                tag, tag, ifd['offset'], ifd['offset'])
+            raise TifftoolsError(msg)
+
+
+def _kept_ifd_ranges(info, ifd):
+    """
+    Collect the source byte ranges that exporting a directory would carry
+    over: the directory record itself, tag values stored outside of the
+    record, and any data blocks copied by source offset.
+
+    :param info: the tiff file information dictionary.
+    :param ifd: the ifd record.
+    :returns: a list of (start, end, ifd offset) tuples.
+    :raises TifftoolsError: if the ranges cannot be verified.
+    """
+    _check_ifd_complete(info, ifd)
+    offset, length = _ifd_record_range(info, ifd)
+    ranges = [(offset, offset + length, ifd['offset'])]
+    for tag, taginfo in sorted(ifd['tags'].items()):
+        if 'offset' in taginfo:
+            pos = taginfo['offset']
+            length = taginfo['count'] * Datatype[taginfo['datatype']].size
+            if not check_offset(info['size'], pos, length):
+                msg = 'Data for tag %d (0x%x) in directory at offset %d (0x%x) is out of bounds.' % (  # noqa
+                    tag, tag, ifd['offset'], ifd['offset'])
+                raise TifftoolsError(msg)
+            ranges.append((pos, pos + length, ifd['offset']))
+        if tag in Tag and Tag[tag].isOffsetData():
+            ranges += _ranges_from_pairs(
+                info, ifd, _offset_data_pairs(info, ifd, Tag[tag], taginfo))
+    return ranges
+
+
+def _excluded_ifd_ranges(info, ifd):
+    """
+    Collect the protected source byte ranges of an excluded directory: the
+    strip and tile pixel bytes.
+
+    :param info: the tiff file information dictionary.
+    :param ifd: the ifd record.
+    :returns: a list of (start, end, ifd offset) tuples.
+    :raises TifftoolsError: if the ranges cannot be verified.
+    """
+    _check_ifd_complete(info, ifd)
+    ranges = []
+    for tag in (Tag.StripOffsets, Tag.TileOffsets):
+        if int(tag) in ifd['tags']:
+            ranges += _ranges_from_pairs(
+                info, ifd, _offset_data_pairs(info, ifd, tag, ifd['tags'][int(tag)]))
+    return ranges
+
+
+def _find_overlap(keptRanges, excludedRanges):
+    """
+    Find an overlap between two lists of (start, end, ifd offset) half-open
+    byte ranges.  Ranges of zero length never overlap, and ranges that merely
+    touch do not overlap.
+
+    :param keptRanges: ranges used by the retained directories.
+    :param excludedRanges: protected ranges of the excluded directories.
+    :returns: None if there is no overlap, otherwise a ((start, end), kept ifd
+        offset, excluded ifd offset) tuple describing one intersection.
+    """
+    keptRanges = sorted(r for r in keptRanges if r[0] < r[1])
+    excludedRanges = sorted(r for r in excludedRanges if r[0] < r[1])
+    kidx = eidx = 0
+    while kidx < len(keptRanges) and eidx < len(excludedRanges):
+        kstart, kend, kifd = keptRanges[kidx]
+        estart, eend, eifd = excludedRanges[eidx]
+        if kstart < eend and estart < kend:
+            return (max(kstart, estart), min(kend, eend)), kifd, eifd
+        if kend < eend:
+            kidx += 1
+        else:
+            eidx += 1
+    return None
+
+
+def _export_isolation_result(excludePages, status, **kwargs):
+    """
+    Build a check_export_isolation result dictionary, including a formatted
+    message.
+
+    :param excludePages: the list of excluded top-level page numbers.
+    :param status: one of 'exportable', 'overlap', or 'unverifiable'.
+    :param kwargs: additional entries for the result dictionary.
+    :returns: the result dictionary.
+    """
+    result = {'exclude': list(excludePages), 'status': status}
+    result.update(kwargs)
+    pages = ','.join(str(page) for page in result['exclude'])
+    if status == OVERLAP:
+        start, end = result['overlapRange']
+        detail = 'overlap: kept directory at offset %d (0x%x) and excluded directory at offset %d (0x%x) share byte range [%d, %d)' % (  # noqa
+            result['keptIfdOffset'], result['keptIfdOffset'],
+            result['excludedIfdOffset'], result['excludedIfdOffset'], start, end)
+    elif status == UNVERIFIABLE:
+        detail = 'unverifiable: %s' % result['reason']
+    else:
+        detail = 'exportable'
+    result['message'] = 'Excluding page(s) %s: %s' % (pages, detail)
+    return result
+
+
+def check_export_isolation(info, excludePages):
+    """
+    Check whether a tiff file, as read by read_tiff, can be exported without
+    some of its top-level pages while guaranteeing that the remaining pages do
+    not reference any pixel bytes of the excluded pages.  Excluding a page
+    also excludes its subdirectories.  The strip and tile pixel bytes of every
+    excluded directory are protected: if a directory record, a tag value
+    stored outside of its record, or any data block copied by source offset of
+    a retained directory occupies even one byte of a protected half-open byte
+    range, the file cannot be exported.  Ranges that merely touch and ranges
+    of zero length do not count as overlapping.
+
+    The info record should come from a strict read (read_tiff with
+    maxUnknown=0 and strict=True) so that directories that were not read
+    completely are detected.
+
+    :param info: the tiff file information dictionary from read_tiff.
+    :param excludePages: an iterable of 0-based top-level page numbers to
+        exclude, or a single page number.
+    :returns: a dictionary with a 'status' of 'exportable', 'overlap', or
+        'unverifiable', a 'message' describing the verdict, and, for
+        'overlap', 'keptIfdOffset', 'excludedIfdOffset', and 'overlapRange'
+        entries; for 'unverifiable', a 'reason' entry.
+    """
+    if isinstance(excludePages, int):
+        excludePages = [excludePages]
+    excludePages = list(excludePages)
+    ifds = info.get('ifds') or []
+    if info.get('ifdReduction'):
+        return _export_isolation_result(
+            excludePages, UNVERIFIABLE,
+            reason='input is not a complete tiff file')
+    if info.get('unknownDatatype'):
+        return _export_isolation_result(
+            excludePages, UNVERIFIABLE,
+            reason='file contains an unknown datatype')
+    if info.get('incomplete'):
+        return _export_isolation_result(
+            excludePages, UNVERIFIABLE,
+            reason='file was not read completely: %s' % info['incomplete'])
+    invalid = [page for page in excludePages
+               if not isinstance(page, int) or page < 0 or page >= len(ifds)]
+    if invalid:
+        return _export_isolation_result(
+            excludePages, UNVERIFIABLE,
+            reason='invalid page number(s): %s' % ', '.join(str(page) for page in invalid))
+    excluded = set(excludePages)
+    keptIdx = [idx for idx in range(len(ifds)) if idx not in excluded]
+    if not keptIdx:
+        return _export_isolation_result(
+            excludePages, UNVERIFIABLE, reason='no pages remain after exclusion')
+    try:
+        excludedRanges = []
+        for ifd in _iter_ifd_tree([ifd for idx, ifd in enumerate(ifds) if idx in excluded]):
+            excludedRanges += _excluded_ifd_ranges(info, ifd)
+        keptRanges = []
+        for ifd in _iter_ifd_tree([ifd for idx, ifd in enumerate(ifds) if idx not in excluded]):
+            keptRanges += _kept_ifd_ranges(info, ifd)
+    except TifftoolsError as exc:
+        return _export_isolation_result(excludePages, UNVERIFIABLE, reason=str(exc))
+    overlap = _find_overlap(keptRanges, excludedRanges)
+    if overlap:
+        (start, end), keptIfdOffset, excludedIfdOffset = overlap
+        return _export_isolation_result(
+            excludePages, OVERLAP, keptIfdOffset=keptIfdOffset,
+            excludedIfdOffset=excludedIfdOffset, overlapRange=(start, end))
+    return _export_isolation_result(excludePages, EXPORTABLE)

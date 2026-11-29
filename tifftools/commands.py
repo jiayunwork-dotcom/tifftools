@@ -14,7 +14,8 @@ import tempfile
 from .constants import (Datatype, EPSGTypes, GeoTiffAngularUnits, GeoTiffGeoKey, GeoTiffLinearUnits,
                         GeoTiffTransformations, Tag, get_or_create_tag)
 from .exceptions import TifftoolsError
-from .tifftools import read_tiff, read_tiff_limit_ifds, write_tiff
+from .tifftools import (EXPORTABLE, _export_isolation_result, check_export_isolation, read_tiff,
+                        read_tiff_limit_ifds, write_tiff)
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +44,58 @@ def _apply_flags_to_ifd(ifd, bigtiff=None, bigendian=None, **kwargs):
         ifd['bigEndian'] = bool(bigendian)
 
 
+def _parse_exclude_pages(exclude):
+    """
+    Normalize an exclude-pages option into a list of page numbers.  Values
+    may be integers or strings; strings may contain comma or whitespace
+    separated numbers.  Values that cannot be parsed are kept as-is so that
+    they are reported as invalid page numbers.
+
+    :param exclude: a page number, a string, or a list of page numbers and
+        strings.
+    :returns: a list of page numbers and unparsable values.
+    """
+    if isinstance(exclude, (int, str)):
+        exclude = [exclude]
+    pages = []
+    for item in exclude:
+        if isinstance(item, int):
+            pages.append(item)
+            continue
+        for part in str(item).replace(',', ' ').split():
+            try:
+                pages.append(int(part))
+            except ValueError:
+                pages.append(part)
+    return pages
+
+
+def _check_export_isolation_for_source(source, exclude):
+    """
+    Read a source file and check whether it can be exported without the
+    specified top-level pages.  The file is read strictly, so directories
+    that cannot be read completely make the export unverifiable.
+
+    :param source: the source path.
+    :param exclude: a list of 0-based top-level page numbers to exclude.
+    :returns: a tuple of the read_tiff info record (or None if the file could
+        not be read) and the check_export_isolation result dictionary.
+    """
+    exclude = _parse_exclude_pages(exclude)
+    try:
+        info = read_tiff(source, maxUnknown=0, strict=True)
+    except (TifftoolsError, struct.error, RecursionError) as exc:
+        return None, _export_isolation_result(
+            exclude, 'unverifiable', reason='cannot read source file: %s' % exc)
+    return info, check_export_isolation(info, exclude)
+
+
 def tiff_merge(*args, **kwargs):
     """Alias for tiff_concat."""
     return tiff_concat(*args, **kwargs)
 
 
-def tiff_concat(source, output, overwrite=False, maxUnknown=None, **kwargs):
+def tiff_concat(source, output, overwrite=False, maxUnknown=None, exclude=None, **kwargs):
     """
     Concatenate a list of source files into a single output file.
 
@@ -57,7 +104,28 @@ def tiff_concat(source, output, overwrite=False, maxUnknown=None, **kwargs):
     :param overwrite: if False, throw an error if the output already exists.
     :param maxUnknown: if not None, stop reading after this many unknown
         datatypes.
+    :param exclude: if not None, a list of 0-based top-level page numbers to
+        exclude from a single source file.  Excluding a page also excludes
+        its subdirectories.  The source is re-read and checked at write time;
+        the output is only written if the remaining pages can be exported
+        without referencing pixel bytes of the excluded pages.  Otherwise an
+        error is raised and any existing output file is left unchanged.
     """
+    if exclude is not None:
+        sources = source if isinstance(source, (list, tuple)) else [source]
+        if len(sources) != 1:
+            msg = 'Excluding pages requires exactly one source file.'
+            raise TifftoolsError(msg)
+        info, result = _check_export_isolation_for_source(sources[0], exclude)
+        if result['status'] != EXPORTABLE:
+            raise TifftoolsError(result['message'])
+        excluded = {page for page in result['exclude'] if isinstance(page, int)}
+        ifds = [ifd for idx, ifd in enumerate(info['ifds']) if idx not in excluded]
+        _apply_flags_to_ifd(ifds, **kwargs)
+        write_tiff(ifds, output, allowExisting=overwrite,
+                   ifdsFirst=kwargs.get('ifdsfirst', False),
+                   dedup=kwargs.get('dedup', False))
+        return
     ifds = []
     for path in source:
         nextInfo = read_tiff(path, maxUnknown=maxUnknown)
@@ -255,7 +323,7 @@ class ExtendedJsonEncoder(json.JSONEncoder):
         return '%s:%s' % (type(obj).__name__, repr(obj))
 
 
-def tiff_dump(source, max=20, dest=None, maxUnknown=None, **kwargs):
+def tiff_dump(source, max=20, dest=None, maxUnknown=None, exclude=None, **kwargs):
     """
     Print the tiff information.
 
@@ -264,8 +332,26 @@ def tiff_dump(source, max=20, dest=None, maxUnknown=None, **kwargs):
     :param dest: an open stream to write to.
     :param maxUnknown: if not None, stop reading after this many unknown
         datatypes.
+    :param exclude: if not None, a list of 0-based top-level page numbers to
+        exclude.  Instead of the usual dump, print whether the source could
+        be exported without those pages: 'exportable', 'overlap' (with the
+        offsets of a kept and an excluded directory and the byte range they
+        share), or 'unverifiable' (with a reason).
+    :returns: if exclude is specified, the check result dictionary (or a list
+        of them for a list of sources); otherwise, None.
     """
     dest = sys.stdout if dest is None else dest
+    if exclude is not None:
+        if isinstance(source, list):
+            results = []
+            for src in source:
+                _info, result = _check_export_isolation_for_source(src, exclude)
+                dest.write('%s: %s\n' % (src, result['message']))
+                results.append(result)
+            return results
+        _info, result = _check_export_isolation_for_source(source, exclude)
+        dest.write(result['message'] + '\n')
+        return result
     if isinstance(source, list):
         if kwargs.get('outformat') == 'json':
             dest.write('{\n')
@@ -280,11 +366,11 @@ def tiff_dump(source, max=20, dest=None, maxUnknown=None, **kwargs):
             tiff_dump(src, max=max, dest=dest, maxUnknown=maxUnknown, **kwargs)
             if kwargs.get('outformat') == 'json':
                 dest.write(',\n' if srcidx + 1 != len(source) else '\n}')
-        return
+        return None
     info = read_tiff(source, maxUnknown=maxUnknown)
     if kwargs.get('outformat') == 'json':
         json.dump(info, dest, indent=2, cls=ExtendedJsonEncoder)
-        return
+        return None
     linePrefix = ''
     if kwargs.get('outformat') == 'yaml':
         dest.write('  header:\n    endian: %s\n    bigTiff: %s\n  ifds:\n' % (
@@ -831,6 +917,14 @@ use 'sample.tiff,1'."""
     parserConcat.add_argument(
         '--overwrite', '-y', action='store_true',
         help='Allow overwriting an existing output file.')
+    parserConcat.add_argument(
+        '--exclude', '--exclude-pages', '--exclude_pages', action='append',
+        metavar='PAGES',
+        help='Comma-separated list of 0-based top-level page numbers to '
+        'exclude from a single source file; excluding a page also excludes '
+        'its subdirectories.  The output is only written if the remaining '
+        'pages do not reference pixel bytes of the excluded pages; '
+        'otherwise any existing output file is left unchanged.')
 
     parserInfo = subparsers.add_parser(
         'dump',
@@ -851,6 +945,13 @@ use 'sample.tiff,1'."""
     parserInfo.add_argument(
         '--yaml', dest='outformat', action='store_const', const='yaml',
         help='Output as yaml.')
+    parserInfo.add_argument(
+        '--exclude', '--exclude-pages', '--exclude_pages', action='append',
+        metavar='PAGES',
+        help='Comma-separated list of 0-based top-level page numbers to '
+        'exclude.  Instead of the usual dump, check whether the source '
+        'could be exported without those pages and print the verdict: '
+        'exportable, overlap, or unverifiable.')
 
     parserSet = subparsers.add_parser(
         'set',
