@@ -38,6 +38,8 @@ Commands
 
 - ``tifftools concat [--overwrite] source [source ...] output``: merge multiple tiff files together.  Alias: ``tifftools merge``.  This is also available as the library function ``tifftools.tiff_concat``.
 
+- ``tifftools concat --bigendian|-B (or --littleendian|-L) source [source ...] output``: merge sources into a single TIFF written in the chosen byte order.  When an output byte order differs from a source directory's byte order, its strip and tile pixel data is reencoded so that sample values are preserved: 8-bit sample bytes are copied unchanged, while 16-bit samples are byte-swapped.  Only uncompressed (``Compression=1``), un-predicted (``Predictor=1``), ``FillOrder=1`` directories of unsigned samples (``SampleFormat=1`` or absent) whose ``BitsPerSample`` are all 8 or all 16 can be reordered; directories that cannot be reordered raise an error and leave any existing output file unchanged.  When neither byte-order flag is given, the output follows the byte order of the first source directory, and same-order pages are copied byte for byte as before.
+
 - ``tifftools concat --exclude 1,3 [--overwrite] source output``: write a copy of a single tiff file without the specified 0-based top-level pages.  Excluding a page also excludes its subdirectories.  The output is only written if the remaining pages can be exported without referencing any strip or tile pixel bytes of the excluded pages; otherwise an error is reported and any existing output file is left unchanged.  The source is re-read and re-checked when the copy is written.  This is also available as the library function ``tifftools.tiff_concat`` with the ``exclude`` parameter.
 
 - ``tifftools dump [--max MAX] [--json] source [source ...]``: print information about a tiff file, including all tags, IFDs, and subIFDs.  Alias: ``tifftool info``.  This is also available as the library function ``tifftools.tiff_dump``.
@@ -148,6 +150,28 @@ Combine multiple TIFF files into one:
     inputs = ['./photo1.tif', './photo2.tif', './photo3.tif']
     result_path = './photos.tif'
     tifftools.tiff_concat(inputs, result_path)
+
+Rewrite a TIFF in the opposite byte order.  Pixel values are preserved by
+reencoding 16-bit strip and tile samples; 8-bit sample bytes are unchanged:
+
+.. code-block:: python
+
+    import tifftools
+    info = tifftools.read_tiff('./photo16.tif')
+    # bigEndian=True for big-endian output, False for little-endian.  With
+    # bigEndian=None the output follows the first source directory.
+    tifftools.write_tiff(info, './photo16-bigendian.tif', bigEndian=True)
+
+The IFD lists of several sources can also be combined and written in one call,
+each directory being interpreted against its own source byte order:
+
+.. code-block:: python
+
+    import tifftools
+    ifds = []
+    for path in ['./photo1.tif', './photo2.tif']:
+        ifds.extend(tifftools.read_tiff(path)['ifds'])
+    tifftools.write_tiff(ifds, './photos-bigendian.tif', bigEndian=True)
 
 Check whether a multi-page TIFF can be shared without some of its pages, and
 write the redacted copy if it can:
@@ -313,6 +337,23 @@ uses 64-bit integer datatypes, it must be written as a BigTIFF.
 
 Limitations
 ===========
+
+Byte-order conversion of pixel data is deliberately limited.  When a TIFF is
+written with a different byte order than its source, only strip and tile pixel
+data is reencoded, and only for uncompressed (``Compression=1``),
+un-predicted (``Predictor=1``), ``FillOrder=1`` directories of unsigned
+samples (``SampleFormat=1``, including when the tag is absent) whose
+``BitsPerSample`` values are all 8 or all 16.  ``Predictor``, ``FillOrder``,
+and ``SampleFormat`` default to 1 when absent.  Eight-bit sample bytes are
+order independent and are copied verbatim; 16-bit samples are byte-swapped so
+that their numeric values are unchanged.  Every swapped block must have an
+offset and positive byte count that stay inside the source file, and a 16-bit
+block must have an even byte length.  Any directory that needs conversion but
+does not meet these conditions raises a ``TifftoolsError`` before the output
+file is created or modified; directories whose byte order already matches the
+output are always copied with the original byte-for-byte behavior.  The same
+source bytes referenced by directories of different sample widths are
+interpreted independently at each directory's own width.
 
 Unknown tags that are offsets and have a datatype other than IFD or IFD8 won't
 be copied properly, as it is impossible to distinguish integer data from

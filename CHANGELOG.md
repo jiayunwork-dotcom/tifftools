@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Features
+- Reencode strip and tile pixel data when writing a TIFF in a different byte order (`--bigendian`/`--littleendian`, or the `bigEndian` parameter of `write_tiff` and `tiff_concat`). 16-bit unsigned samples are byte-swapped to preserve their values while 8-bit sample bytes are copied unchanged. Conversion is limited to uncompressed (`Compression=1`), un-predicted (`Predictor=1`), `FillOrder=1` directories whose `BitsPerSample` are all 8 or all 16; unsupported directories raise `TifftoolsError` before the output is created or modified. Each source directory is interpreted against its own source byte order, including subdirectories and the same bytes referenced at different sample widths
 - Add an optional isolated export mode: `tifftools dump --exclude <pages>` checks whether a tiff can be exported without the specified 0-based top-level pages (reporting `exportable`, `overlap`, or `unverifiable`), and `tifftools concat --exclude <pages> source output` writes the redacted copy only when the check passes.  The same check is available as `tifftools.check_export_isolation` and via the `exclude` parameter of `tifftools.tiff_dump` and `tifftools.tiff_concat`
 - Add a `strict` parameter to `read_tiff` that detects cyclic directory references and records incompletely read directories
 
